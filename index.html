@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#111827">
+  <title>ATC 墨水屏上传器</title>
+  <style>
+    :root { color-scheme: light; font-family: -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #f3f4f6; color: #111827; }
+    main { width: min(720px,100%); margin: 0 auto; padding: 18px 14px 40px; }
+    h1 { margin: 0 0 6px; font-size: 1.55rem; }
+    .hint { margin: 0 0 16px; color: #4b5563; line-height: 1.5; }
+    .card { margin: 12px 0; padding: 14px; background: white; border-radius: 14px; box-shadow: 0 3px 16px #11182712; }
+    .row { display: flex; flex-wrap: wrap; gap: 9px; align-items: center; }
+    button,.file-label { appearance: none; border: 0; border-radius: 10px; padding: 11px 14px; background: #2563eb; color: white; font: inherit; font-weight: 650; cursor: pointer; }
+    button.secondary,.file-label.secondary { background: #e5e7eb; color: #111827; }
+    button.success { background: #15803d; }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    input[type=file] { display: none; }
+    #status { margin-top: 12px; padding: 10px 12px; border-radius: 9px; background: #eff6ff; color: #1e40af; font-weight: 600; }
+    canvas { display: block; width: 100%; height: auto; margin: 12px auto 0; border: 1px solid #9ca3af; background: white; image-rendering: pixelated; }
+    .meta { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 10px; color: #4b5563; font-size: .92rem; }
+    pre { height: 230px; overflow: auto; margin: 10px 0 0; padding: 10px; background: #111827; color: #d1fae5; border-radius: 9px; font: 12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace; white-space: pre-wrap; word-break: break-all; }
+    .warning { display: none; padding: 10px; margin-bottom: 12px; border-radius: 9px; background: #fef3c7; color: #92400e; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>ATC 墨水屏上传器</h1>
+  <p class="hint">iOS / Bluefy 兼容版。扫描时显示全部 BLE 设备，请手动选择 <strong>ATC_XXXXXX</strong>。</p>
+  <div id="secureWarning" class="warning">Web Bluetooth 需要 HTTPS 页面和支持蓝牙的浏览器。iOS 请使用 Bluefy。</div>
+
+  <section class="card">
+    <div class="row">
+      <button id="connectButton">连接蓝牙</button>
+      <button id="disconnectButton" class="secondary" disabled>断开</button>
+      <button id="infoButton" class="secondary" disabled>读取屏幕信息</button>
+    </div>
+    <div id="status">尚未连接</div>
+    <div class="meta"><span id="deviceName">设备：—</span><span id="displayInfo">画布：250 × 128，四色</span></div>
+  </section>
+
+  <section class="card">
+    <div class="row">
+      <label class="file-label secondary" for="imageInput">选择图片</label>
+      <input id="imageInput" type="file" accept="image/*">
+      <button id="testButton" class="secondary">生成四色测试图</button>
+      <button id="uploadButton" class="success" disabled>上传 RAW</button>
+    </div>
+    <canvas id="canvas" width="250" height="128"></canvas>
+  </section>
+
+  <section class="card">
+    <div class="row"><strong>协议日志</strong><button id="clearButton" class="secondary">清空</button></div>
+    <pre id="log"></pre>
+  </section>
+</main>
+
+<script>
+"use strict";
+
+const OEPL_UUID = "00001337-0000-1000-8000-00805f9b34fb";
+const BLOCK_DATA_SIZE = 4096;
+const BLOCK_PART_DATA_SIZE = 230;
+
+const ui = {
+  connect: document.querySelector("#connectButton"),
+  disconnect: document.querySelector("#disconnectButton"),
+  info: document.querySelector("#infoButton"),
+  upload: document.querySelector("#uploadButton"),
+  image: document.querySelector("#imageInput"),
+  test: document.querySelector("#testButton"),
+  clear: document.querySelector("#clearButton"),
+  status: document.querySelector("#status"),
+  log: document.querySelector("#log"),
+  device: document.querySelector("#deviceName"),
+  display: document.querySelector("#displayInfo"),
+  canvas: document.querySelector("#canvas")
+};
+
+const state = {
+  device: null,
+  server: null,
+  characteristic: null,
+  width: 250,
+  height: 128,
+  imageBytes: null,
+  packets: [],
+  packetIndex: 0,
+  blockId: 0,
+  uploading: false
+};
+
+function stamp() { return new Date().toLocaleTimeString(); }
+function log(message) {
+  ui.log.textContent += `${stamp()}  ${message}\n`;
+  ui.log.scrollTop = ui.log.scrollHeight;
+}
+function setStatus(message) { ui.status.textContent = message; }
+function hex(bytes, limit = bytes.length) {
+  const shown = bytes.slice(0, limit);
+  return Array.from(shown, b => b.toString(16).padStart(2, "0").toUpperCase()).join("") + (bytes.length > limit ? "…" : "");
+}
+function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+
+async function connect() {
+  if (!navigator.bluetooth) throw new Error("当前浏览器不支持 Web Bluetooth");
+  setStatus("正在打开设备选择器…");
+  log("调用 requestDevice：acceptAllDevices=true");
+  const device = await navigator.bluetooth.requestDevice({
+    acceptAllDevices: true,
+    optionalServices: [OEPL_UUID]
+  });
+
+  state.device = device;
+  device.addEventListener("gattserverdisconnected", onDisconnected);
+  ui.device.textContent = `设备：${device.name || device.id || "未知"}`;
+  setStatus(`正在连接 ${device.name || "设备"}…`);
+  state.server = await device.gatt.connect();
+  const service = await state.server.getPrimaryService(OEPL_UUID);
+  state.characteristic = await service.getCharacteristic(OEPL_UUID);
+  await state.characteristic.startNotifications();
+  state.characteristic.addEventListener("characteristicvaluechanged", onNotification);
+
+  ui.connect.disabled = true;
+  ui.disconnect.disabled = false;
+  ui.info.disabled = false;
+  ui.upload.disabled = false;
+  setStatus(`已连接 ${device.name || "设备"}`);
+  log(`连接成功，Service/Characteristic ${OEPL_UUID}`);
+  await sendCommand(0x0005);
+}
+
+function disconnect() {
+  if (state.device?.gatt?.connected) state.device.gatt.disconnect();
+  else onDisconnected();
+}
+
+function onDisconnected() {
+  state.characteristic = null;
+  state.server = null;
+  state.uploading = false;
+  state.packets = [];
+  ui.connect.disabled = false;
+  ui.disconnect.disabled = true;
+  ui.info.disabled = true;
+  ui.upload.disabled = true;
+  setStatus("连接已断开");
+  log("BLE 已断开");
+}
+
+async function write(bytes) {
+  if (!state.characteristic) throw new Error("尚未连接");
+  if (typeof state.characteristic.writeValueWithoutResponse === "function") {
+    await state.characteristic.writeValueWithoutResponse(bytes);
+  } else {
+    await state.characteristic.writeValue(bytes);
+  }
+}
+
+async function sendCommand(command, payload = new Uint8Array()) {
+  const packet = new Uint8Array(2 + payload.length);
+  packet[0] = command >> 8;
+  packet[1] = command & 0xff;
+  packet.set(payload, 2);
+  log(`CMD> ${command.toString(16).padStart(4, "0").toUpperCase()} ${payload.length ? hex(payload, 20) : ""}`);
+  await write(packet);
+}
+
+async function onNotification(event) {
+  const view = event.target.value;
+  const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+  if (bytes.length < 2) return;
+  const command = (bytes[0] << 8) | bytes[1];
+  const payload = bytes.slice(2);
+  log(`BLE< ${command.toString(16).padStart(4, "0").toUpperCase()} ${hex(payload, 24)}`);
+
+  try {
+    switch (command) {
+      case 0x0005: applyDisplayInfo(payload); break;
+      case 0x00c4: await resendPart(); break;
+      case 0x00c5: await sendNextPart(); break;
+      case 0x00c6: await handleBlockRequest(payload); break;
+      case 0x00c7:
+        state.uploading = false;
+        state.packets = [];
+        setStatus("上传完成，屏幕正在刷新");
+        await sendCommand(0x0003);
+        break;
+      case 0xffff:
+        state.uploading = false;
+        setStatus("设备拒绝了命令");
+        break;
+    }
+  } catch (error) {
+    state.uploading = false;
+    setStatus(`传输错误：${error.message || error}`);
+    log(`ERROR ${error.stack || error}`);
+  }
+}
+
+function applyDisplayInfo(payload) {
+  if (payload.length < 31) return;
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const inverted = payload[19] === 1;
+  const first = view.getUint16(22, true);
+  const second = view.getUint16(24, true);
+  const width = inverted ? first : second;
+  const height = inverted ? second : first;
+  if (width > 0 && height > 0 && width <= 2000 && height <= 2000) {
+    state.width = width;
+    state.height = height;
+    ui.canvas.width = width;
+    ui.canvas.height = height;
+    drawTestPattern();
+  }
+  ui.display.textContent = `画布：${state.width} × ${state.height}，颜色数：${payload[30] + 1}`;
+  setStatus("屏幕信息读取完成");
+}
+
+function drawTestPattern() {
+  const ctx = ui.canvas.getContext("2d", { willReadFrequently: true });
+  const colours = ["#000000", "#ffffff", "#ffd500", "#e00000"];
+  const labels = ["BLACK", "WHITE", "YELLOW", "RED"];
+  const w = ui.canvas.width / 4;
+  colours.forEach((colour, index) => {
+    ctx.fillStyle = colour;
+    ctx.fillRect(Math.floor(index * w), 0, Math.ceil(w), ui.canvas.height);
+    ctx.fillStyle = index === 0 || index === 3 ? "white" : "black";
+    ctx.font = `bold ${Math.max(11, Math.floor(ui.canvas.height / 10))}px sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(labels[index], (index + .5) * w, ui.canvas.height / 2);
+  });
+  setStatus("已生成四色测试图");
+}
+
+function loadImage(file) {
+  const image = new Image();
+  const url = URL.createObjectURL(file);
+  image.onload = () => {
+    const ctx = ui.canvas.getContext("2d", { willReadFrequently: true });
+    const scale = Math.min(ui.canvas.width / image.width, ui.canvas.height / image.height);
+    const width = image.width * scale;
+    const height = image.height * scale;
+    ctx.fillStyle = "white";
+    ctx.fillRect(0, 0, ui.canvas.width, ui.canvas.height);
+    ctx.drawImage(image, (ui.canvas.width - width) / 2, (ui.canvas.height - height) / 2, width, height);
+    URL.revokeObjectURL(url);
+    setStatus(`已载入 ${file.name}`);
+  };
+  image.onerror = () => { URL.revokeObjectURL(url); setStatus("图片读取失败"); };
+  image.src = url;
+}
+
+function nearestColour(r, g, b) {
+  const palette = [
+    [255, 255, 255, 0], // white: 00
+    [0, 0, 0, 1],       // black: 10
+    [220, 0, 0, 2],     // red:   01
+    [255, 210, 0, 3]    // yellow:11
+  ];
+  let best = palette[0], bestDistance = Infinity;
+  for (const colour of palette) {
+    const distance = (r - colour[0]) ** 2 + (g - colour[1]) ** 2 + (b - colour[2]) ** 2;
+    if (distance < bestDistance) { bestDistance = distance; best = colour; }
+  }
+  return best[3];
+}
+
+function canvasToRaw2Bpp() {
+  const ctx = ui.canvas.getContext("2d", { willReadFrequently: true });
+  const rgba = ctx.getImageData(0, 0, ui.canvas.width, ui.canvas.height).data;
+  const pixels = ui.canvas.width * ui.canvas.height;
+  const planeSize = Math.ceil(pixels / 8);
+  const first = new Uint8Array(planeSize);
+  const second = new Uint8Array(planeSize);
+  for (let pixel = 0; pixel < pixels; pixel++) {
+    const colour = nearestColour(rgba[pixel * 4], rgba[pixel * 4 + 1], rgba[pixel * 4 + 2]);
+    const mask = 1 << (7 - (pixel & 7));
+    if (colour === 1 || colour === 3) first[pixel >> 3] |= mask;
+    if (colour === 2 || colour === 3) second[pixel >> 3] |= mask;
+  }
+  const raw = new Uint8Array(planeSize * 2);
+  raw.set(first);
+  raw.set(second, planeSize);
+  return raw;
+}
+
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function writeLe(target, offset, value, bytes) {
+  let current = BigInt(value);
+  for (let index = 0; index < bytes; index++) {
+    target[offset + index] = Number(current & 0xffn);
+    current >>= 8n;
+  }
+}
+
+async function upload() {
+  if (!state.characteristic || state.uploading) return;
+  state.imageBytes = canvasToRaw2Bpp();
+  if (state.imageBytes.length !== 8000) {
+    throw new Error(`当前固件要求 250×128 四色 RAW（8000 字节），实际为 ${state.imageBytes.length}`);
+  }
+  state.uploading = true;
+  state.packets = [];
+  state.packetIndex = 0;
+  setStatus(`准备上传 ${state.imageBytes.length} 字节…`);
+
+  const info = new Uint8Array(17);
+  info[0] = 0xff;
+  writeLe(info, 1, BigInt(crc32(state.imageBytes)), 8);
+  writeLe(info, 9, state.imageBytes.length, 4);
+  info[13] = 0x21;
+  await sendCommand(0x0064, info);
+}
+
+async function handleBlockRequest(payload) {
+  if (!state.uploading || payload.length < 16) return;
+  state.blockId = payload[9];
+  const start = state.blockId * BLOCK_DATA_SIZE;
+  const data = state.imageBytes.slice(start, start + BLOCK_DATA_SIZE);
+  const block = new Uint8Array(4 + data.length);
+  writeLe(block, 0, data.length, 2);
+  let checksum = 0;
+  for (const byte of data) checksum = (checksum + byte) & 0xffff;
+  writeLe(block, 2, checksum, 2);
+  block.set(data, 4);
+
+  state.packets = [];
+  for (let offset = 0, part = 0; offset < block.length; offset += BLOCK_PART_DATA_SIZE, part++) {
+    const packet = new Uint8Array(3 + BLOCK_PART_DATA_SIZE);
+    packet[1] = state.blockId;
+    packet[2] = part;
+    packet.set(block.slice(offset, offset + BLOCK_PART_DATA_SIZE), 3);
+    let crc = 0;
+    for (let index = 1; index < packet.length; index++) crc = (crc + packet[index]) & 0xff;
+    packet[0] = crc;
+    state.packets.push(packet);
+  }
+  state.packetIndex = 0;
+  await sendCommand(0x0002);
+  await sleep(50);
+  await sendCurrentPart();
+}
+
+async function sendCurrentPart() {
+  const packet = state.packets[state.packetIndex];
+  if (!packet) return;
+  const sent = Math.min(state.imageBytes.length, state.blockId * BLOCK_DATA_SIZE + state.packetIndex * BLOCK_PART_DATA_SIZE);
+  setStatus(`上传中 ${Math.floor(sent / state.imageBytes.length * 100)}%（块 ${state.blockId + 1}，包 ${state.packetIndex + 1}/${state.packets.length}）`);
+  await sendCommand(0x0065, packet);
+}
+
+async function resendPart() {
+  log(`重发块 ${state.blockId} 包 ${state.packetIndex}`);
+  await sleep(80);
+  await sendCurrentPart();
+}
+
+async function sendNextPart() {
+  state.packetIndex++;
+  if (state.packetIndex < state.packets.length) await sendCurrentPart();
+  else setStatus(`块 ${state.blockId + 1} 已发送，等待设备请求下一块…`);
+}
+
+function report(error) {
+  const message = error?.message || String(error);
+  setStatus(`错误：${message}`);
+  log(`ERROR ${error?.stack || message}`);
+}
+
+ui.connect.addEventListener("click", () => connect().catch(report));
+ui.disconnect.addEventListener("click", disconnect);
+ui.info.addEventListener("click", () => sendCommand(0x0005).catch(report));
+ui.upload.addEventListener("click", () => upload().catch(report));
+ui.test.addEventListener("click", drawTestPattern);
+ui.image.addEventListener("change", () => ui.image.files[0] && loadImage(ui.image.files[0]));
+ui.clear.addEventListener("click", () => { ui.log.textContent = ""; });
+
+if (!window.isSecureContext || !navigator.bluetooth) document.querySelector("#secureWarning").style.display = "block";
+drawTestPattern();
+log("页面已就绪；iOS 请使用 Bluefy 打开。\n");
+</script>
+</body>
+</html>
