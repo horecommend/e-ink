@@ -29,12 +29,13 @@
 <body>
 <main>
   <h1>ATC 墨水屏上传器</h1>
-  <p class="hint">iOS / Bluefy 兼容版。扫描时显示全部 BLE 设备，请手动选择 <strong>ATC_XXXXXX</strong>。</p>
+  <p class="hint">iOS / Bluefy 兼容版。默认只显示名称以 <strong>ATC_</strong> 开头的设备；如兼容性异常可改用“显示全部设备”。</p>
   <div id="secureWarning" class="warning">Web Bluetooth 需要 HTTPS 页面和支持蓝牙的浏览器。iOS 请使用 Bluefy。</div>
 
   <section class="card">
     <div class="row">
-      <button id="connectButton">连接蓝牙</button>
+      <button id="connectButton">扫描 ATC 设备</button>
+      <button id="connectAllButton" class="secondary">显示全部设备</button>
       <button id="disconnectButton" class="secondary" disabled>断开</button>
       <button id="infoButton" class="secondary" disabled>读取屏幕信息</button>
     </div>
@@ -67,6 +68,7 @@ const BLOCK_PART_DATA_SIZE = 230;
 
 const ui = {
   connect: document.querySelector("#connectButton"),
+  connectAll: document.querySelector("#connectAllButton"),
   disconnect: document.querySelector("#disconnectButton"),
   info: document.querySelector("#infoButton"),
   upload: document.querySelector("#uploadButton"),
@@ -105,14 +107,14 @@ function hex(bytes, limit = bytes.length) {
 }
 function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 
-async function connect() {
+async function connect(showAll = false) {
   if (!navigator.bluetooth) throw new Error("当前浏览器不支持 Web Bluetooth");
   setStatus("正在打开设备选择器…");
-  log("调用 requestDevice：acceptAllDevices=true");
-  const device = await navigator.bluetooth.requestDevice({
-    acceptAllDevices: true,
-    optionalServices: [OEPL_UUID]
-  });
+  const options = showAll
+    ? { acceptAllDevices: true, optionalServices: [OEPL_UUID] }
+    : { filters: [{ namePrefix: "ATC_" }], optionalServices: [OEPL_UUID] };
+  log(showAll ? "扫描全部 BLE 设备" : "只扫描名称前缀 ATC_");
+  const device = await navigator.bluetooth.requestDevice(options);
 
   state.device = device;
   device.addEventListener("gattserverdisconnected", onDisconnected);
@@ -125,6 +127,7 @@ async function connect() {
   state.characteristic.addEventListener("characteristicvaluechanged", onNotification);
 
   ui.connect.disabled = true;
+  ui.connectAll.disabled = true;
   ui.disconnect.disabled = false;
   ui.info.disabled = false;
   ui.upload.disabled = false;
@@ -144,6 +147,7 @@ function onDisconnected() {
   state.uploading = false;
   state.packets = [];
   ui.connect.disabled = false;
+  ui.connectAll.disabled = false;
   ui.disconnect.disabled = true;
   ui.info.disabled = true;
   ui.upload.disabled = true;
@@ -380,7 +384,8 @@ function report(error) {
   log(`ERROR ${error?.stack || message}`);
 }
 
-ui.connect.addEventListener("click", () => connect().catch(report));
+ui.connect.addEventListener("click", () => connect(false).catch(report));
+ui.connectAll.addEventListener("click", () => connect(true).catch(report));
 ui.disconnect.addEventListener("click", disconnect);
 ui.info.addEventListener("click", () => sendCommand(0x0005).catch(report));
 ui.upload.addEventListener("click", () => upload().catch(report));

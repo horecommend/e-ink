@@ -8,7 +8,8 @@ line, using service and characteristic UUID `0x1337`.
 
 ## Features
 
-- Bluefy-compatible device chooser (`acceptAllDevices: true`)
+- Bluefy-compatible single-prefix filter (`namePrefix: ATC_`)
+- Explicit show-all fallback (`acceptAllDevices: true`)
 - Full Bluetooth UUID: `00001337-0000-1000-8000-00805f9b34fb`
 - Reads display information with command `0x0005`
 - 250 x 128 default canvas
@@ -21,7 +22,8 @@ line, using service and characteristic UUID `0x1337`.
 
 1. Serve the repository through HTTPS (GitHub Pages is suitable).
 2. On iPhone or iPad, open the page in Bluefy, not ordinary Safari.
-3. Tap **Connect** and choose the required `ATC_XXXXXX` device.
+3. Tap **Scan ATC devices** and choose the required `ATC_XXXXXX` device. If
+   Bluefy rejects filtering, use **Show all devices** as a fallback.
 4. Select an image or generate the built-in four-colour test pattern.
 5. Tap **Upload RAW** and keep Bluefy in the foreground until `00C7` appears.
 
